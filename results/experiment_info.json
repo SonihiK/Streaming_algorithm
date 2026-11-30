@@ -1,0 +1,10 @@
+{
+  "python": "3.13.18",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+  "records": 100000,
+  "unique_movies": 1682,
+  "repeats": 5,
+  "timing": "file reading and algorithm updates; mean of repeats",
+  "memory": "sys.getsizeof(main array) + sys.getsizeof(wrapper); excludes ground truth"
+}
