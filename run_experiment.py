@@ -3,8 +3,9 @@ from __future__ import annotations
 import argparse
 import csv
 import math
-import os
 import statistics
+import json
+import platform
 import sys
 import time
 import urllib.request
@@ -135,10 +136,13 @@ def benchmark_bloom(path: Path, exact_counts: dict[int, int], m_bits: int, k: in
 
     # All actual MovieLens 100K movie IDs are <= 1682.
     # Use 10,000 definitely-unseen IDs to estimate the false positive rate.
-    unseen = range(2000, 12000)
+    unseen = [movie_id for movie_id in range(2000, 12000) if movie_id not in exact_counts]
+    if not unseen:
+        raise ValueError("No absent IDs in the evaluation range.")
     false_positives = sum(1 for movie_id in unseen if bf.contains(movie_id))
-    fpr = false_positives / 10000
+    fpr = false_positives / len(unseen)
 
+    assert false_negatives == 0, "Bloom Filter must not produce false negatives."
     n = len(exact_counts)
     theoretical_fpr = (1 - math.exp(-k * n / m_bits)) ** k
     avg_time = statistics.mean(times)
@@ -148,7 +152,7 @@ def benchmark_bloom(path: Path, exact_counts: dict[int, int], m_bits: int, k: in
         "k": k,
         "memory_bytes": bf.memory_bytes,
         "time_sec": avg_time,
-        "throughput_rps": 100000 / avg_time,
+        "throughput_rps": sum(exact_counts.values()) / avg_time,
         "false_positives": false_positives,
         "fpr": fpr,
         "theoretical_fpr": theoretical_fpr,
@@ -173,6 +177,7 @@ def benchmark_cms(path: Path, exact_counts: dict[int, int], width: int, depth: i
     for movie_id, true_count in exact_counts.items():
         est = cms.estimate(movie_id)
         error = est - true_count  # CMS should never underestimate.
+        assert error >= 0, "CMS must not underestimate positive updates."
         errors.append(error)
         relative_errors.append(error / true_count)
         exact_matches += int(error == 0)
@@ -191,7 +196,7 @@ def benchmark_cms(path: Path, exact_counts: dict[int, int], width: int, depth: i
         "depth": depth,
         "memory_bytes": cms.memory_bytes,
         "time_sec": avg_time,
-        "throughput_rps": 100000 / avg_time,
+        "throughput_rps": sum(exact_counts.values()) / avg_time,
         "mae": statistics.mean(errors),
         "rmse": rmse,
         "weighted_relative_error": sum(errors) / total_true,
@@ -211,46 +216,77 @@ def write_csv(path: Path, rows: list[dict]):
 
 
 def make_charts(out_dir: Path, bloom_rows: list[dict], cms_rows: list[dict]):
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        print("[info] matplotlib is not installed; PNG charts are skipped.")
-        return
+    # Non-interactive backend works in Colab and headless environments.
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
-    labels = [f"{r['m_bits']}/{r['k']}" for r in bloom_rows]
-    values = [r["fpr"] * 100 for r in bloom_rows]
-    plt.figure(figsize=(8, 4.5))
-    plt.bar(labels, values)
-    plt.xlabel("Bloom parameter (m bits / k hashes)")
-    plt.ylabel("False Positive Rate (%)")
-    plt.title("Bloom Filter: accuracy vs parameter")
-    plt.tight_layout()
-    plt.savefig(out_dir / "bloom_fpr.png", dpi=180)
-    plt.close()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bloom_labels = [f"{r['m_bits']}/{r['k']}" for r in bloom_rows]
+    cms_labels = [f"{r['width']}x{r['depth']}" for r in cms_rows]
 
-    labels = [f"{r['width']}x{r['depth']}" for r in cms_rows]
-    values = [r["mae"] for r in cms_rows]
-    plt.figure(figsize=(8, 4.5))
-    plt.bar(labels, values)
-    plt.xlabel("Count-Min Sketch parameter (width x depth)")
-    plt.ylabel("MAE (count)")
-    plt.title("Count-Min Sketch: estimation error")
-    plt.tight_layout()
-    plt.savefig(out_dir / "cms_mae.png", dpi=180)
-    plt.close()
+    def save(fig, filename):
+        fig.tight_layout()
+        fig.savefig(out_dir / filename, dpi=180, bbox_inches="tight")
+        plt.close(fig)
 
-    plt.figure(figsize=(8, 4.5))
-    bloom_mem = [r["memory_bytes"] / 1024 for r in bloom_rows]
-    bloom_acc = [100 - r["fpr"] * 100 for r in bloom_rows]
-    plt.scatter(bloom_mem, bloom_acc)
-    for x, y, label in zip(bloom_mem, bloom_acc, labels[: len(bloom_mem)]):
-        pass
-    plt.xlabel("Memory (KiB)")
-    plt.ylabel("Bloom true-negative accuracy on unseen queries (%)")
-    plt.title("Bloom Filter: memory-accuracy trade-off")
-    plt.tight_layout()
-    plt.savefig(out_dir / "bloom_tradeoff.png", dpi=180)
-    plt.close()
+    # Figure 1: measured and theoretical false positive rates.
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.bar(bloom_labels, [r['fpr'] * 100 for r in bloom_rows], label="Measured")
+    ax.plot(bloom_labels, [r['theoretical_fpr'] * 100 for r in bloom_rows],
+            marker="o", label="Theoretical")
+    ax.set(xlabel="Bloom parameter (m bits / k hashes)",
+           ylabel="False Positive Rate (%)", title="Bloom Filter: false positive rate")
+    ax.legend()
+    save(fig, "bloom_fpr.png")
+
+    # Figure 2: logarithmic scale makes small MAE values visible.
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    mae = [r['mae'] for r in cms_rows]
+    ax.bar(cms_labels, mae)
+    if all(v > 0 for v in mae):
+        ax.set_yscale("log")
+    ax.set(xlabel="Count-Min Sketch (width x depth)", ylabel="MAE (count)",
+           title="Count-Min Sketch: estimation error")
+    save(fig, "cms_mae.png")
+
+    # Figure 3: Bloom memory vs true-negative accuracy.
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    x = [r['memory_bytes'] / 1024 for r in bloom_rows]
+    y = [100 * (1 - r['fpr']) for r in bloom_rows]
+    ax.scatter(x, y)
+    for i, (xx, yy, label) in enumerate(zip(x, y, bloom_labels)):
+        ax.annotate(label, (xx, yy), xytext=(6, -12 if i == 2 else 6),
+                    textcoords="offset points", fontsize=8)
+    ax.margins(x=0.15, y=0.15)
+    ax.set(xlabel="Memory (KiB)", ylabel="True-negative accuracy (%)",
+           title="Bloom Filter: memory-accuracy trade-off")
+    save(fig, "bloom_tradeoff.png")
+
+    # Figure 4: CMS memory vs mean absolute error.
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    x = [r['memory_bytes'] / 1024 for r in cms_rows]
+    ax.plot(x, mae, marker="o")
+    if all(v > 0 for v in mae):
+        ax.set_yscale("log")
+    for xx, yy, label in zip(x, mae, cms_labels):
+        ax.annotate(label, (xx, yy), xytext=(5, 6),
+                    textcoords="offset points", fontsize=8)
+    ax.margins(x=0.15, y=0.15)
+    ax.set(xlabel="Memory (KiB)", ylabel="MAE (count)",
+           title="Count-Min Sketch: memory-error trade-off")
+    save(fig, "cms_tradeoff.png")
+
+    # Figure 5: average stream processing time across all 12 settings.
+    fig, ax = plt.subplots(figsize=(10, 5))
+    labels = ["BF " + x for x in bloom_labels] + ["CMS " + x for x in cms_labels]
+    values = [r['time_sec'] for r in bloom_rows + cms_rows]
+    ax.bar(labels[:len(bloom_rows)], values[:len(bloom_rows)], label="Bloom Filter")
+    ax.bar(labels[len(bloom_rows):], values[len(bloom_rows):], label="Count-Min Sketch")
+    ax.tick_params(axis="x", labelrotation=45)
+    ax.set(ylabel="Mean processing time (s)", title="Stream processing time by parameter")
+    ax.legend()
+    save(fig, "time_compare.png")
 
 
 def main():
@@ -260,6 +296,9 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("results"))
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
+
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
 
     data_path = args.data if args.data else download_dataset(args.data_root)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -278,6 +317,27 @@ def main():
     write_csv(args.out / "bloom_results.csv", bloom_rows)
     write_csv(args.out / "cms_results.csv", cms_rows)
     make_charts(args.out, bloom_rows, cms_rows)
+
+    # Record the actual runtime environment for reproducibility.
+    cpu = platform.processor() or platform.machine()
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("model name"):
+                cpu = line.split(":", 1)[1].strip()
+                break
+    metadata = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "cpu": cpu,
+        "records": records,
+        "unique_movies": len(exact_counts),
+        "repeats": args.repeats,
+        "timing": "file reading and algorithm updates; mean of repeats",
+        "memory": "sys.getsizeof(main array) + sys.getsizeof(wrapper); excludes ground truth",
+    }
+    (args.out / "experiment_info.json").write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print("\n[Bloom Filter]")
     for r in bloom_rows:
